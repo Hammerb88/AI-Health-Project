@@ -31,6 +31,7 @@ Design (observational, so read results as hypotheses, not treatment advice):
 
 Run from data/:  python combo_therapy_xgb.py
 Outputs: derived/models/combo/*.parquet|csv, reports/models/combo/*.csv|png|md
+(<comparison>_shap.png: out-of-fold SHAP beeswarm per comparison)
 """
 
 from __future__ import annotations
@@ -157,6 +158,7 @@ def fit_predict_cate(X: pd.DataFrame, t: np.ndarray, y: np.ndarray):
     strat = y.astype(int) * 2 + t
     Xt = X.assign(combo=t.astype(float))
     oof_p = np.zeros((N_REPEATS, n))
+    shap_oof = np.zeros((n, Xt.shape[1]))     # out-of-fold TreeSHAP, repeat 0
     cate = np.zeros((N_REPEATS, n))
     rows, imps = [], []
     pos = y.mean()
@@ -177,9 +179,13 @@ def fit_predict_cate(X: pd.DataFrame, t: np.ndarray, y: np.ndarray):
                              brier_null=np.mean((pos - y[te]) ** 2)))
             g = clf.get_booster().get_score(importance_type="total_gain")
             imps.append(pd.Series(g, name=f"r{r}f{k}"))
+            if r == 0:
+                shap_oof[te] = clf.get_booster().predict(
+                    xgb.DMatrix(Xt.iloc[te]), pred_contribs=True)[:, :-1]
     imp = pd.concat(imps, axis=1).fillna(0).mean(axis=1)
     imp = (imp / imp.sum()).sort_values(ascending=False)
-    return oof_p.mean(0), cate.mean(0), cate, pd.DataFrame(rows), imp
+    shap_df = pd.DataFrame(shap_oof, columns=Xt.columns)
+    return oof_p.mean(0), cate.mean(0), cate, pd.DataFrame(rows), imp, shap_df, Xt
 
 
 def cross_fit_propensity(X: pd.DataFrame, t: np.ndarray) -> np.ndarray:
@@ -262,6 +268,19 @@ def policy_value(t, y, cate, ps):
 
 # --------------------------------------------------------------------------- report
 
+def plot_shap(name, label, shap_df, Xt, top=20):
+    """Beeswarm of out-of-fold SHAP values (log-odds of durable benefit), top features by mean |SHAP|."""
+    import shap
+    plt.figure()
+    shap.summary_plot(shap_df.values, Xt, max_display=top, show=False, plot_size=(9, 0.38 * top + 1.5))
+    ax = plt.gca()
+    ax.set_xlabel("SHAP value (impact on log-odds of durable benefit; out-of-fold)")
+    ax.set_title(f"{label}\nSHAP, XGBoost (5-fold CV, held-out patients)", fontsize=11)
+    plt.tight_layout()
+    plt.savefig(REP / f"{name}_shap.png", dpi=130, bbox_inches="tight")
+    plt.close("all")
+
+
 def plot_comparison(name, label, summ, imp):
     fig, ax = plt.subplots(1, 2, figsize=(13, 6), gridspec_kw=dict(width_ratios=[1.3, 1]))
     top = pd.concat([summ.head(10), summ.tail(10)]).drop_duplicates("feature").sort_values("diff_pp")
@@ -303,7 +322,10 @@ def main():
         print(f"\n== {name}: n={len(d)}  combo={t.sum()}  mono={(1 - t).sum()}  "
               f"durable rate combo={y[t == 1].mean():.2f} mono={y[t == 0].mean():.2f}  features={X.shape[1]}")
 
-        p, cate, cate_reps, folds, imp = fit_predict_cate(X, t, y)
+        p, cate, cate_reps, folds, imp, shap_df, Xt = fit_predict_cate(X, t, y)
+        plot_shap(name, cfg["label"], shap_df, Xt)
+        shap_df.abs().mean().sort_values(ascending=False).rename("mean_abs_shap").to_csv(
+            OUT / f"{name}_shap_mean_abs.csv")
         ps = cross_fit_propensity(X, t)
         summ = mutation_summary(d, X, alt, t, y, cate, rng)
         pol = policy_value(t, y, cate, ps)
@@ -372,7 +394,8 @@ def write_readme(ov: pd.DataFrame, summ: pd.DataFrame):
                      f"[{f(r.lr_OR_lo)}, {f(r.lr_OR_hi)}] | {f(r.lr_p, 3)} | {f(r.lr_q, 3)} |")
     else:
         L.append("None.")
-    L += ["", "Per-comparison detail: `<comparison>_mutations.csv` and `<comparison>.png`. "
+    L += ["", "Per-comparison detail: `<comparison>_mutations.csv`, `<comparison>.png`, and "
+          "`<comparison>_shap.png` (out-of-fold SHAP beeswarm). "
           "Per-patient estimates: `derived/models/combo/patient_cate.parquet`."]
     (REP / "README.md").write_text("\n".join(L) + "\n", encoding="utf-8")
 

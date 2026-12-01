@@ -23,4 +23,4 @@ Durable benefit = on first treatment episode >= 365 days (breast, prostate, NSCL
 | breast_cdk46 | TP53_mut | 127 (42) | -3.9 [-7.3, -0.6] | 0.30 [0.12, 0.77] | 0.013 | 0.223 |
 | prostate_ari | FOXA1_mut | 86 (21) | -1.4 [-2.1, -0.6] | 0.32 [0.11, 0.95] | 0.039 | 0.852 |
 
-Per-comparison detail: `<comparison>_mutations.csv` and `<comparison>.png`. Per-patient estimates: `derived/models/combo/patient_cate.parquet`.
+Per-comparison detail: `<comparison>_mutations.csv`, `<comparison>.png`, and `<comparison>_shap.png` (out-of-fold SHAP beeswarm). Per-patient estimates: `derived/models/combo/patient_cate.parquet`.
