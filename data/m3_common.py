@@ -9,7 +9,11 @@ confirm_strict.py and report_models.py.
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
+import os
 import re
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -30,13 +34,18 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*did not converge.*")
 warnings.filterwarnings("ignore", message=".*max_iter was reached.*")
 
-MODELS_DIR = L.DERIVED / "models"
-REPORT_DIR = C.REPORTS / "models"
+# Output folders. M3_MODELS_DIR / M3_REPORT_DIR redirect them (e.g. a scratch folder for a trial run).
+MODELS_DIR = Path(os.environ.get("M3_MODELS_DIR", L.DERIVED / "models"))
+REPORT_DIR = Path(os.environ.get("M3_REPORT_DIR", C.REPORTS / "models"))
 COHORTS = [*C.COHORTS, "pooled"]
 CONTROL_COHORTS = C.COHORTS
 SEED = 20261106
 PHASE1_REPEATS = [f"fold_r{r:02d}" for r in range(5)]
 ALL_REPEATS = [f"fold_r{r:02d}" for r in range(20)]
+# Trial mode: M3_REPEATS=1 runs only the first repeat(s) of every stage (a quick end-to-end check).
+if os.environ.get("M3_REPEATS"):
+    _n = int(os.environ["M3_REPEATS"])
+    PHASE1_REPEATS, ALL_REPEATS = PHASE1_REPEATS[:_n], ALL_REPEATS[:_n]
 COV_SCALE = 10.0                       # 4.3: covariates approximately unpenalized in elastic-net regression
 B_MIN_DAYS = 30                        # P10 / 1.1
 
@@ -45,7 +54,16 @@ NEVER = {"SAMPLE_ID", "PATIENT_ID", "cohort", "label_A", "label_A_on", "label_B"
          "t_days", "tier_strict", "tier_strict_noint", "tier_relaxed", "main_analysis",
          "s3_survivorship_keep", "hypermutated", "facets_pass", "followup_days",
          "biopsy_organ_coarse", "low_purity", "prior_med_to_msk", "PRIOR_MED_TO_MSK"}
-C_EXCLUDE = {"biopsy_organ_coarse", "low_purity"}
+# I9: adjuvant_start is excluded from every model input. Together with metastatic_at_collection it
+# orders collection against class_start, i.e. it encodes the label (100% of 8-23% of rows per cohort).
+C_EXCLUDE = {"biopsy_organ_coarse", "low_purity", "adjuvant_start"}
+# I10: "later-course" covariates describe the therapy that starts after collection for pre-treatment
+# samples (plus HER2, whose timing is undocumented). Dropped only in the `no_later` sensitivity variant.
+# I11: for the secondary Target B outcome B_t (days since first dose), days_since_class_stop is a summand
+# of the outcome itself (t_days = cum_days_on_class + days_since_class_stop for off-class samples).
+B_T_DROP = {"days_since_class_stop", "days_since_class_stop_missing"}
+LATER_COURSE = {"subclass", "companion_cdk46", "ovarian_suppression", "fluoropyrimidine_backbone",
+                "drug_class", "n_prior_classes", "HER2"}
 
 # Positive / negative controls for the gate (6.5).
 GATE_POS = {"breast": ["ESR1_LBD"], "nsclc": ["EGFR_T790M", "MET_amp"], "prostate": ["AR_amp", "AR_LBD"]}
@@ -154,6 +172,7 @@ def select_rows(cohort: str, variant: str, target: str = "A") -> tuple[pd.DataFr
         "facets": nonhyper & (t.facets_pass == 1),
         "B_main": nonhyper & (t.label_A == 1) & (t.label_B >= B_MIN_DAYS),
         "B_all": nonhyper & (t.label_A == 1),
+        "no_later": nonhyper,                       # I10: main rows, later-course covariates removed
     }[variant]
     d = t[m.to_numpy()].copy().reset_index(drop=True)
     if variant == "hyper_incl":
@@ -228,9 +247,19 @@ class Design:
         return X * self.scale_
 
 
-def make_design(cohort: str, fs: str, scale_cov: bool = False, unpen_cov: bool = False) -> Design:
+def make_design(cohort: str, fs: str, scale_cov: bool = False, unpen_cov: bool = False, drop=()) -> Design:
     alt, types, cset, keep = feature_spec(cohort, fs)
-    return Design(alt, types, cset, keep, scale_cov=scale_cov, unpen_cov=unpen_cov)
+    types = {c: k for c, k in types.items() if c not in set(drop)}
+    return Design(alt, types, cset - set(drop), keep, scale_cov=scale_cov, unpen_cov=unpen_cov)
+
+
+def config_fingerprint() -> str:
+    """Short hash of everything that decides a job's inputs besides its spec: covariate lists, exclusions,
+    Target B threshold and repeats. Saved jobs and stage markers from other settings are never reused."""
+    cfg = {"C_EXCLUDE": sorted(C_EXCLUDE), "LATER_COURSE": sorted(LATER_COURSE), "B_T_DROP": sorted(B_T_DROP), "NEVER": sorted(NEVER),
+           "COV_A": sorted(PP.COVARIATES_A), "COV_B": sorted(PP.COVARIATES_B), "GENOMIC": sorted(PP.GENOMIC),
+           "B_MIN_DAYS": B_MIN_DAYS, "repeats": [PHASE1_REPEATS, ALL_REPEATS]}
+    return hashlib.sha1(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12]
 
 
 class PenalizedLR:
@@ -455,7 +484,9 @@ def clf_metrics(y: np.ndarray, p: np.ndarray, calib: bool = False) -> dict:
 
 
 def reg_metrics(y: np.ndarray, p: np.ndarray) -> dict:
-    return {"spearman": spearmanr(y, p).statistic, "mae_days": float(np.mean(np.abs(np.expm1(y) - np.expm1(p)))),
+    # A constant prediction (the median baseline) has no ranking: Spearman is undefined -> NaN, no warning.
+    rho = np.nan if np.ptp(p) == 0 or np.ptp(y) == 0 else spearmanr(y, p).statistic
+    return {"spearman": rho, "mae_days": float(np.mean(np.abs(np.expm1(y) - np.expm1(p)))),
             "r2_log": 1 - np.sum((y - p) ** 2) / np.sum((y - y.mean()) ** 2)}
 
 

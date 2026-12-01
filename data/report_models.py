@@ -42,6 +42,8 @@ def load():
          "firth": pd.read_csv(MD / "firth_strict.csv"), "strat": pd.read_csv(MD / "stratified_enrichment.csv"),
          "share": pd.read_csv(MD / "block_share.csv"), "gate": pd.read_csv(MD / "control_gate.csv"),
          "clus": pd.read_csv(MD / "shap_clusters.csv")}
+    if (MD / "no_later_check.csv").exists():
+        D["nl"] = pd.read_csv(MD / "no_later_check.csv").fillna("")
     # Target B is optional: without its outputs, the Target B figures (M11) and table (MT5) are skipped.
     D["has_B"] = (MD / "selection_targetB.csv").exists() and (D["rep"].stage == "targetB").any()
     if D["has_B"]:
@@ -581,6 +583,12 @@ def readme(D, T):
           "2.5–97.5% spread across folds, which is resampling variability, not a confidence interval.", "",
           "## Control gate (Section 6.5)", "", fmt_table(g, ["cohort", "variant", "feature", "expect", "rank_alt",
                                                             "mean_shap_altered", "passed"]), "",
+          *(["## Sensitivity: later-course covariates and HER2 removed (I10)", "",
+             "Rule fixed before the run: material if |ΔAUC| > 0.01, a positive control leaves the top 10 "
+             "alterations, or < 70% of the top-10 alterations stay. Same repeats (r00–r04) for both runs.", "",
+             fmt_table(D["nl"], ["cohort", "model", "auc_main", "auc_no_later", "delta_auc", "genome_gain_main",
+                                 "genome_gain_no_later", "top10_overlap", "controls_lost", "material", "note"]), ""]
+            if "nl" in D else []),
           "## Model selection and headline (MT2)", "",
           fmt_table(t2, ["cohort", "selected", "auc_F2", "auc_F0_same_model", "auc_covonly", "delta_auc",
                          "delta_auc_fold_lo", "delta_auc_fold_hi", "delta_auc_p_nb", "pr_auc", "prevalence",

@@ -41,7 +41,7 @@ def per_sample(cohort: str, model: str) -> tuple[pd.DataFrame, pd.Series]:
     kept = sh[v].notna().groupby([sh.repeat, sh.fold]).any().mean()      # share of fold-models keeping it
     ps = sh[v].fillna(0.0).groupby(sh.SAMPLE_ID).mean()                  # filtered in a fold -> 0 (6.2)
     n_rep = sh.groupby("SAMPLE_ID").repeat.nunique()
-    assert (n_rep == 20).all(), f"[{cohort}/{model}] every sample has one SHAP vector per repeat"
+    assert (n_rep == len(M.ALL_REPEATS)).all(), f"[{cohort}/{model}] every sample has one SHAP vector per repeat"
     return ps, kept
 
 
@@ -171,6 +171,10 @@ def main() -> None:
     pd.DataFrame(share_rows).to_csv(OUT / "block_share.csv", index=False)
     inter.to_csv(OUT / "interactions.csv", index=False)
     strat.to_csv(OUT / "stratified_enrichment.csv", index=False)
+    nl = no_later_check(sel)
+    nl.to_csv(OUT / "no_later_check.csv", index=False)
+    print("I10 sensitivity (later-course covariates and HER2 removed):")
+    print(nl.drop(columns="note").round(3).to_string(index=False))
     g = pd.DataFrame(gate_rows)
     g.to_csv(OUT / "control_gate.csv", index=False)
     print(g.to_string(index=False))
@@ -180,6 +184,48 @@ def main() -> None:
               f"mean SHAP among altered {x.mean_shap_altered:+.3f}")
     assert gated.passed.all(), "6.5 control gate failed: stop and debug before writing figures"
     print("  [ok] 7. control gate passes")
+
+
+# I10 decision rule, fixed before the run: the later-course covariates "materially" matter if dropping
+# them moves the selected model's AUC by more than 0.01, drops a positive control out of the top 10
+# alterations, or leaves fewer than 70% of the top-10 alterations in place.
+NL_AUC, NL_OVERLAP, NL_TOP = 0.01, 0.70, 10
+
+
+def _top_alts(ss: pd.DataFrame, k: int = NL_TOP) -> list[str]:
+    a = ss[(ss.block == "X")].groupby("feature").mean_abs.mean()
+    return list(a[a > ZERO].sort_values(ascending=False).head(k).index)
+
+
+def no_later_check(sel: dict) -> pd.DataFrame:
+    """Compare the `no_later` sensitivity run with the main run on the same repeats (r00-r04)."""
+    reps = M.PHASE1_REPEATS
+    p2f = pd.read_parquet(OUT / "phase2_folds.parquet")
+    snf = pd.read_parquet(OUT / "sens_folds.parquet")
+    p2s = pd.read_parquet(OUT / "phase2_shap_sum.parquet")
+    sns = pd.read_parquet(OUT / "sens_shap_sum.parquet")
+    rows = []
+    for c in M.COHORTS:
+        m = sel[c]
+        def auc(df, variant, fs):
+            x = df[(df.cohort == c) & (df.model == m) & (df.variant == variant) & (df.fs == fs) & df.repeat.isin(reps)]
+            return x.set_index(["repeat", "fold"]).auc
+        main2, nl2 = auc(p2f, "main", "F2"), auc(snf, "no_later", "F2")
+        main0, nl0 = auc(p2f, "main", "F0"), auc(snf, "no_later", "F0")
+        d_auc = (nl2 - main2).mean()
+        top_main = _top_alts(p2s[(p2s.cohort == c) & (p2s.model == m) & (p2s.variant == "main") & (p2s.fs == "F2")
+                                 & p2s.repeat.isin(reps)])
+        top_nl = _top_alts(sns[(sns.cohort == c) & (sns.model == m) & (sns.variant == "no_later") & (sns.fs == "F2")])
+        overlap = len(set(top_main) & set(top_nl)) / len(top_main) if top_main else np.nan
+        lost = [f for f in M.GATE_POS.get(c, []) if f in top_main and f not in top_nl]
+        material = bool(abs(d_auc) > NL_AUC or lost or (overlap == overlap and overlap < NL_OVERLAP))
+        rows.append({"cohort": c, "model": m, "auc_main": main2.mean(), "auc_no_later": nl2.mean(),
+                     "delta_auc": d_auc, "genome_gain_main": (main2 - main0).mean(),
+                     "genome_gain_no_later": (nl2 - nl0).mean(), "top10_overlap": overlap,
+                     "controls_lost": ", ".join(lost), "material": material,
+                     "note": "subclass separates osimertinib from 1st/2nd-gen TKIs, so T790M may shift for "
+                             "biological reasons" if c in ("nsclc", "pooled") else ""})
+    return pd.DataFrame(rows)
 
 
 def gate(cohort: str, model: str, r: pd.DataFrame) -> list[dict]:

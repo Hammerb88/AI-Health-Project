@@ -11,6 +11,17 @@ Stages (run in order; each writes derived/models/<stage>_*.parquet):
   finalize combined files + per-repeat (pooled OOF) metrics           (5.1, 5.3)
 
 Run: ``python train_models.py all`` or ``python train_models.py phase1 select ...``
+
+Options:
+  --skip targetB   leave stages out (e.g. ``all --skip targetB`` = Target A only)
+  --force          rerun stages even if they already finished with the current settings
+  --jobs N         parallel workers (default 8)
+
+Resuming: every finished job is saved under derived/models/_checkpoints/<stage>/, and every
+finished long stage writes derived/models/_done_<stage>.json. After a crash or restart, rerun
+the same command: finished stages are skipped and the interrupted stage picks up its saved jobs.
+Saved jobs and markers record the run settings (M.config_fingerprint()), so results made with
+different covariates are never reused.
 """
 
 from __future__ import annotations
@@ -21,6 +32,7 @@ import json
 import os
 import shutil
 import time
+from pathlib import Path
 
 import joblib
 
@@ -41,7 +53,8 @@ def cached_job(spec: dict, repeat: str) -> dict:
     """Run one job, or load it if a previous (interrupted) run already finished it.
     Each finished job is saved to derived/models/_checkpoints/<stage>/; the folder is
     removed once the stage has written its combined outputs."""
-    h = hashlib.sha1(json.dumps([spec, repeat], sort_keys=True, default=str).encode()).hexdigest()[:16]
+    h = hashlib.sha1(json.dumps([spec, repeat, M.config_fingerprint()], sort_keys=True,
+                                default=str).encode()).hexdigest()[:16]
     f = CKPT_DIR / spec["stage"] / f"{h}.pkl"
     if f.exists():
         return joblib.load(f)
@@ -86,7 +99,8 @@ def run_job(spec: dict, repeat: str) -> dict:
             scale = kind == "enet" and fs == "B_full"
             unpen = kind == "lr" and fs == "F2"
             fixed = task == "reg" and cohort == "nsclc"
-            m, des, p = M.tune_fit(kind, task, dtr, ytr, lambda: M.make_design(cohort, fs, scale, unpen),
+            drop = (M.LATER_COURSE if variant == "no_later" else set()) | (M.B_T_DROP if target == "B_t" else set())
+            m, des, p = M.tune_fit(kind, task, dtr, ytr, lambda: M.make_design(cohort, fs, scale, unpen, drop),
                                    seed=M.SEED + 10 * r + k, fixed=fixed)
             assert des.fit_ids_.isdisjoint(set(dte.SAMPLE_ID)), "2. transforms fitted on training rows only"
             if target == "A":
@@ -257,6 +271,8 @@ def stage_sens():
             specs += [spec(c, s, "F2", v, shap="sum"), spec(c, s, "F0", v)]
             if s != "lr":
                 specs += [spec(c, "lr", "F2", v, shap="sum")]
+        # I10: without the later-course covariates and HER2 (selected model, F2 and F0)
+        specs += [spec(c, s, "F2", "no_later", shap="sum"), spec(c, s, "F0", "no_later")]
     run_stage("sens", specs, M.PHASE1_REPEATS)
 
 
@@ -310,11 +326,48 @@ def stage_finalize():
 STAGES = {"phase1": stage_phase1, "select": stage_select, "phase2": stage_phase2, "lc": stage_lc,
           "sens": stage_sens, "targetB": stage_targetB, "finalize": stage_finalize}
 
+# Long stages get a completion marker; select and finalize take seconds and always run.
+LONG = ("phase1", "phase2", "lc", "sens", "targetB")
+NEEDS_SELECTION = ("phase2", "lc", "sens")
+
+
+def _marker(stage: str) -> Path:
+    return OUT / f"_done_{stage}.json"
+
+
+def _state(stage: str) -> dict:
+    """What a finished stage must match to be skipped: run settings, and the model selection it used."""
+    st = {"config": M.config_fingerprint()}
+    if stage in NEEDS_SELECTION and (OUT / "selection.csv").exists():
+        st["selection"] = hashlib.sha1((OUT / "selection.csv").read_bytes()).hexdigest()[:12]
+    return st
+
+
+def is_done(stage: str) -> bool:
+    f = _marker(stage)
+    if stage not in LONG or not f.exists() or not (OUT / f"{stage}_folds.parquet").exists():
+        return False
+    return json.loads(f.read_text()).get("state") == _state(stage)
+
+
+def mark_done(stage: str) -> None:
+    if stage in LONG:
+        _marker(stage).write_text(json.dumps({"state": _state(stage), "finished": time.strftime("%Y-%m-%d %H:%M")}))
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("stages", nargs="+", choices=[*STAGES, "all"])
     ap.add_argument("--jobs", type=int, default=N_JOBS)
+    ap.add_argument("--skip", nargs="*", default=[], choices=list(STAGES))
+    ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
     N_JOBS = a.jobs
-    for st in (list(STAGES) if "all" in a.stages else a.stages):
+    OUT.mkdir(parents=True, exist_ok=True)
+    print(f"[settings] {M.config_fingerprint()}  output: {OUT}  repeats: {len(M.PHASE1_REPEATS)}/{len(M.ALL_REPEATS)}")
+    for st in [s for s in (list(STAGES) if "all" in a.stages else a.stages) if s not in a.skip]:
+        if not a.force and is_done(st):
+            print(f"[{st}] already finished with these settings; skipped (use --force to redo)")
+            continue
         STAGES[st]()
+        mark_done(st)

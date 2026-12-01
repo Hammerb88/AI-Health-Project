@@ -9,3 +9,9 @@ data/*.tar.gz
 # Machine-specific run files
 data/derived/logs/suspended_pids.txt
 data/derived/models/_checkpoints/
+
+# Archived results from earlier runs (kept locally; earlier versions are in git history)
+data/derived/models_archive/
+data/reports/models_archive/
+data/derived/models_trial/
+data/reports/models_trial/
